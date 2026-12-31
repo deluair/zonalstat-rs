@@ -1,0 +1,15 @@
+[package]
+name = "zonalstat"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+default-run = "zonalstat"
+
+[dependencies]
+zonalstat-core = { path = "../zonalstat-core" }
+anyhow = "1"
+serde_json = "1"
+
+[[bin]]
+name = "kernel"
+path = "../../benchmarks/kernel.rs"
