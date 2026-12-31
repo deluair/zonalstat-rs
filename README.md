@@ -8,11 +8,16 @@ Build with stable Rust and a native build toolchain for the compression and TLS 
 
 ```sh
 cargo build --release --bin zonalstat
+target/release/zonalstat data/sipp1991_401k.csv --column age --weight fsize --quantile 0.5
 target/release/zonalstat values.tif districts.parquet --quantile 0.5 --histogram
 target/release/zonalstat "$COG_URL" basin.wkb --population population.tif
 ```
 
 Supply one binary Polygon or MultiPolygon in a `.wkb` file, or local GeoParquet with a WKB primary column. Both rasters accept paths or HTTP(S) URLs. Use the zero-based `row` field to join results to the input. Repeat `--quantile` for multiple probabilities. Histograms contain sorted `[value, weight]` pairs and quantiles contain `[probability, value]` pairs.
+
+For an observation table or pre-intersected cells, use `--column VALUE` immediately after the path. Add `--weight NAME` for nonnegative weights and `--coverage NAME` for fractions in [0, 1]. Both default to one. The library exposes the same operation as `zonalstat_core::table(path, value, weight, coverage, distribution)`.
+
+CSV requires a header. JSON accepts an array of objects or a stream of objects in `.json`, `.jsonl` or `.ndjson`. Use CSV or JSON Lines for bounded input memory. A JSON array is loaded together. Each selected field must be present. Empty cells, NA, N/A, null and nonfinite samples are skipped. Quote NaN in JSON or use JSON null. Malformed numeric strings are errors. Each table produces one output row.
 
 ## Library
 
@@ -42,6 +47,8 @@ For a valid pixel with value `xᵢ`, use `wᵢ = fᵢ` or `wᵢ = fᵢ pᵢ` for
 
 | Output | Definition |
 | --- | --- |
+| count | Number of valid observations with positive weight |
+| min, max | Extrema on that support |
 | weight | W = Σ wᵢ |
 | sum | S = Σ wᵢ xᵢ |
 | mean | μ = S / W |
@@ -49,29 +56,63 @@ For a valid pixel with value `xᵢ`, use `wᵢ = fᵢ` or `wᵢ = fᵢ pᵢ` for
 | histogram | Total weight at each distinct value |
 | quantile | First observed value with cumulative weight ≥ qW, for 0 ≤ q ≤ 1 |
 
-Nonfinite samples and GDAL nodata are excluded. Negative population on covered valid cells is an error. Empty zones return zero weight and sum, an empty histogram and null mean, variance and quantiles.
+Each span estimates its own mean and accumulates the residuals around it. The merge tracks centered second moments and compensates additions to the center and weighted totals. Requested quantiles share one ordered histogram scan.
+
+Nonfinite samples and GDAL nodata are excluded. Sparse TIFF blocks with zero offset and length contribute nodata when defined and zero otherwise. Negative population on covered valid cells is an error. Empty zones return zero weight and sum, an empty histogram and null extrema, mean, variance and quantiles.
 
 ## Limits
 
 - Use valid, nonoverlapping 2D polygon parts in the raster CRS. The engine does not validate topology, reproject vectors or compute geodesic areas. Use an equal-area grid for physical area comparisons.
-- Supply single-band BlackIsZero rasters with positive pixel scales and one tiepoint, north up. Paired rasters must match dimensions, transform and GeoKey directory and double parameters. Tile sizes can differ. External masks, separate mask IFDs and scale/offset metadata are ignored.
+- Supply single-band BlackIsZero rasters with positive pixel scales and one tiepoint, north up. Paired rasters must agree on dimensions, transform, GeoKey directory, GeoDoubleParams and GeoAsciiParams. Tile sizes can differ. External masks, separate mask IFDs and scale/offset metadata are ignored.
 - DEFLATE, Zstd, LERC, LERC_DEFLATE and LERC_ZSTD are exercised by local verification. Lossy inputs retain their encoded precision. Remote servers must return consistent 206 responses. Use immutable objects when strong ETags are unavailable.
-- Memory includes block indexes, a decoded block per raster, decoder buffers, a polygon and row scratch space. A single-strip source can require the entire strip. The block guard is 32 Mi pixels and decoder limits also apply. Exact histograms and quantiles add memory proportional to distinct values in the current zone. Spatially order zones to improve block reuse.
+- Memory includes block indexes, a decoded block per raster, decoder buffers, a polygon, active edges and two scratch spans of at most 1,024 doubles each. A single-strip source can require the entire strip. The block guard is 32 Mi pixels and decoder limits also apply. Exact histograms and quantiles add memory proportional to distinct values in the current zone. Spatially order zones to improve block reuse.
 - Geometry and values use binary64. Fractions at or below 32 machine epsilons are treated as zero to suppress cancellation residue. Large integers above 2⁵³ can lose precision.
+
+## Empirical results
+
+[Input snapshots, provenance and SHA-256](data/MANIFEST.md) are committed alongside the [measurements](benchmarks/results.json). [The verification script](benchmarks/check.py) independently computes integer totals and rational moments for both datasets.
+
+The 1991 SIPP research extract records the age of each household head. Weighting that age by household size gives larger households proportionally more influence. This describes the sample and uses no survey expansion factors.
+
+| Households | Sum of household sizes | Weighted age sum | Mean age (years) | Median (years) | Variance (years²) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 9,915 | 28,415 | 1,161,264 | 40.867992 | 40 | 94.098745 |
+
+The spatial workload reads 640 × 560 pixels from Rasterio's RGB scene. The outer rectangle runs from (76.5, 139.5) to (715.5, 698.5) in pixel coordinates. It excludes the rectangle from (301.5, 299.5) to (400.5, 419.5). Half-integer edges round-trip through the source transform and give exact quarter-cell weights. The green band exercises the population input numerically. It carries no demographic meaning.
+
+| Candidate pixels | Positive weights | Weight | Weighted sum | Mean | Median | Variance |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 358,400 | 305,783 | 20,358,930.75 | 6,901,126.4697265625 | 0.338972933 | 0.15625 | 0.115289340 |
+
+Red values use digital numbers divided by 256, an exact binary scaling that keeps the absolute tolerance in fractional intensity units. The 10th and 90th percentiles are 0.046875 and 0.99609375. The verifier checks all occupied histogram bins and four quantiles.
+
+## Same-host measurements
+
+The recorded run used an Apple M5 Max, native Rust release code, Clang `-O3 -mcpu=native` and single-threaded BLAS settings. Medians cover nine in-process runs after two warmups. The ratio is engine time divided by Rust time. Values above one favor Rust. Rscript was absent on this host.
+
+<!-- timings -->
+| Workload | Engine | Median ms | Reference / Rust | Max absolute difference vs Rust |
+| --- | --- | ---: | ---: | ---: |
+| 128-pixel spans | Rust | 1.205250 | 1.000× | 0 |
+| 128-pixel spans | Clang | 1.213417 | 1.007× | 0 |
+| 128-pixel spans | NumPy | 25.501625 | 21.159× | 0 |
+| 128-pixel spans | SciPy | 15.217958 | 12.626× | 0 |
+| Whole window | Rust | 1.190416 | 1.000× | 0 |
+| Whole window | Clang | 1.186458 | 0.997× | 0 |
+| Whole window | NumPy | 1.225167 | 1.029× | 0 |
+| Whole window | SciPy | 1.219291 | 1.024× | 0 |
+| TIFF extraction | Rust | 4.557000 | 1.000× | 0 |
+| TIFF extraction | exactextract | 7.218083 | 1.584× | 4.025e-15 |
+<!-- /timings -->
+
+The reduction timers cover 24 passes over the same 358,400 pairs of binary64 values and weights per run. Rust and C sum eight lanes at a time in 64-element blocks with the same final reduction order. NumPy and SciPy use a weight sum and a dot product per span. All four returned **488,614,338** total weight and **165,627,035.2734375** weighted sum, exactly matching the integer oracle. The short-span advantage comes largely from Python call overhead. With one call sequence per window, all four medians were within 4% of each other. The Rust and Clang rankings varied across runs.
+
+Extraction times include reopening two local DEFLATE TIFFs, decoding, intersection, weighted sum, mean and variance. Rust processes WKB and the Python exactextract binding uses Rasterio and a GeoJSON feature. Both start with the vector input in memory. Neither timer includes process startup, fixture creation, histograms or quantiles. Repeated local reads benefit from the filesystem cache. These measurements do not estimate public-network latency.
+
+The absolute parity gate is 1e-10 in the benchmark units. In **raw squared digital numbers**, the variance errors against the integer oracle were 1.27e-11 for Rust and 2.51e-10 for exactextract. The latter exceeds that absolute threshold on the raw scale. The separate Shapely checks for arbitrary slopes use 1e-8 absolute and 1e-9 relative tolerance.
 
 ## Local verification
 
-Run `scripts/verify.sh` with Rust, rustfmt, Clippy, Clang and uv. It checks for hosted workflows, builds and tests the workspace, compares extraction against Shapely intersections, and regenerates the benchmark results. It downloads [Rasterio's RGB sample](https://github.com/rasterio/rasterio/blob/main/tests/data/RGB.byte.tif) unless `ZONAL_SAMPLE` points to a local copy. Both paths verify the SHA-256 digest.
+Run `./scripts/verify.sh` with Rust, rustfmt, Clippy, Clang and uv. It checks repository hygiene, builds and tests release code, exercises the five codecs locally and over loopback HTTP, compares CSV and JSON results, reruns the benchmarks and verifies the stored timing table. Dependencies may require a first download. Both empirical inputs are local. When Rscript is on PATH, the reduction benchmarks include base R.
 
-## Weighted reduction benchmark
-
-[Raw samples, checksums and tool versions](benchmarks/results.json) were recorded on an Apple M5 Max. Each timed run reduces the same 128 × 128 window 256 times. Red-band values use green-band weights with a half-pixel inset on each side. The green band exercises the second input numerically and has no demographic interpretation.
-
-The table shows median nanoseconds over 11 runs after two warmups. Ratios divide reference time by Rust time. Timers cover the in-process weight and weighted-sum kernel only. They exclude startup, I/O, geometry, decompression, variance and distributions.
-
-| Span | Rust | Clang -O3 | NumPy | SciPy |
-| --- | ---: | ---: | ---: | ---: |
-| 128 pixels | 478,625 | 576,000 (1.20×) | 12,848,250 (26.84×) | 7,939,000 (16.59×) |
-| 16,384 pixels | 473,250 | 493,000 (1.04×) | 815,375 (1.72×) | 748,708 (1.58×) |
-
-All four implementations returned weight 355,001,216 and weighted sum 56,341,232,128 per run. The short spans match the row-oriented extraction loop and include one Python call sequence per row. Batching the full tile amortizes that cost. These timings cannot predict end-to-end extraction speed.
+Use `./scripts/verify.sh --record` to replace the timing receipts and README table on a new host. Review the host description and interpretation before publishing a new run.

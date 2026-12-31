@@ -59,14 +59,25 @@ impl Remote {
         if range != format!("bytes {}-{last}/{len}", self.pos) {
             return Err(invalid());
         }
-        if self.len == 0 {
-            self.validator = hdr
-                .get("etag")
-                .and_then(|v| v.to_str().ok())
-                .filter(|v| !v.starts_with("W/"))
-                .map(str::to_owned);
+        if hdr.get("content-encoding").is_some_and(|v| v != "identity") {
+            return Err(invalid());
         }
-        let data = resp.body_mut().read_to_vec().map_err(io::Error::other)?;
+        let tag = hdr.get("etag").and_then(|v| v.to_str().ok());
+        if self.len == 0 {
+            self.validator = tag
+                .filter(|v| v.starts_with('"') && v.ends_with('"'))
+                .map(str::to_owned);
+        } else if let (Some(expected), Some(actual)) = (&self.validator, tag)
+            && expected != actual
+        {
+            return Err(invalid());
+        }
+        let data = resp
+            .body_mut()
+            .with_config()
+            .limit(last - self.pos + 1)
+            .read_to_vec()
+            .map_err(io::Error::other)?;
         if data.len() as u64 != last - self.pos + 1 {
             return Err(invalid());
         }

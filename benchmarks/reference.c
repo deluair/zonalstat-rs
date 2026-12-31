@@ -4,8 +4,20 @@
 
 static long long now(void) {
     struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
+    clock_gettime(CLOCK_MONOTONIC_RAW, &t);
     return t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+static inline void accumulate(double *restrict m, double *restrict s,
+                              const double *x, const double *w) {
+    for (int j = 0; j < 8; ++j) {
+        m[j] += w[j];
+        s[j] += x[j] * w[j];
+    }
+}
+
+static inline double fold(const double *a) {
+    return ((a[0] + a[4]) + (a[2] + a[6])) + ((a[1] + a[5]) + (a[3] + a[7]));
 }
 
 int main(int argc, char **argv) {
@@ -31,14 +43,13 @@ int main(int argc, char **argv) {
                 double *w = x + n;
                 double m[8] = {0}, s[8] = {0};
                 long i = 0;
-                for (; i+8 <= span; i+=8) {
-                    for (int j = 0; j < 8; ++j) {
-                        m[j] += w[i+j];
-                        s[j] += x[i+j] * w[i+j];
-                    }
+                for (; i+64 <= span; i+=64) {
+                    for (int j = 0; j < 64; j+=8)
+                        accumulate(m, s, x+i+j, w+i+j);
                 }
-                double a = 0, b = 0;
-                for (int j = 0; j < 8; ++j) { a += m[j]; b += s[j]; }
+                for (; i+8 <= span; i+=8)
+                    accumulate(m, s, x+i, w+i);
+                double a = fold(m), b = fold(s);
                 for (; i < span; ++i) { a += w[i]; b += x[i]*w[i]; }
                 mass += a;
                 sum += b;

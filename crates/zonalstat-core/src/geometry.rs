@@ -79,6 +79,10 @@ impl Wkb<'_> {
                     continue;
                 }
                 let slope = (u - x) / (v - y);
+                ensure!(slope.is_finite(), "unrepresentable edge slope");
+                if y.min(v) >= g.h as f64 || y.max(v) <= 0. {
+                    continue;
+                }
                 let (x, y, end, sign) = if y < v {
                     (x, y, v, sign)
                 } else {
@@ -124,6 +128,7 @@ impl Zone {
         row.fill(0.);
         let y = y as f64;
         let mut full = 0.;
+        let mut partial = false;
         for e in edges {
             if e.y >= y + 1. {
                 break;
@@ -147,6 +152,7 @@ impl Zone {
             if first >= row.len() {
                 continue;
             }
+            partial = true;
             let mut prev = d;
             let stop = row.len().min(hi.ceil() as usize);
             for (j, v) in row.iter_mut().enumerate().take(stop).skip(first) {
@@ -166,42 +172,63 @@ impl Zone {
                 row[stop] -= prev
             }
         }
-        for v in row {
-            full += *v;
-            *v = if full <= 32. * f64::EPSILON {
+        let fraction = |f: f64| {
+            if f <= 32. * f64::EPSILON {
                 0.
             } else {
-                full.min(1.)
-            };
+                f.min(1.)
+            }
+        };
+        if partial {
+            for v in row {
+                full += *v;
+                *v = fraction(full);
+            }
+        } else {
+            row.fill(fraction(full));
         }
     }
 }
 
 pub(crate) struct Sweep<'a> {
     pending: &'a [Edge],
+    band: Vec<&'a Edge>,
+    next: usize,
     active: Vec<&'a Edge>,
 }
 impl<'a> Sweep<'a> {
     pub fn new(zone: &'a Zone) -> Self {
         Self {
             pending: &zone.edges,
-            active: Vec::with_capacity(zone.edges.len()),
+            band: Vec::new(),
+            next: 0,
+            active: Vec::new(),
         }
     }
-    pub fn restart(&mut self, zone: &'a Zone) {
-        self.pending = &zone.edges;
+    pub fn band(&mut self, top: u32, bottom: u32) {
+        self.band.retain(|e| e.end > top as f64);
+        let n = self.pending.partition_point(|e| e.y < bottom as f64);
+        self.band
+            .extend(self.pending[..n].iter().filter(|e| e.end > top as f64));
+        self.pending = &self.pending[n..];
+    }
+    pub fn is_empty(&self) -> bool {
+        self.band.is_empty()
+    }
+    pub fn restart(&mut self) {
+        self.next = 0;
         self.active.clear();
     }
     pub fn coverage(&mut self, x: u32, y: u32, row: &mut [f64]) {
         self.active.retain(|e| e.end > y as f64);
-        while let Some((edge, rest)) = self.pending.split_first() {
+        while let Some(&edge) = self.band.get(self.next) {
             if edge.y >= y as f64 + 1. {
                 break;
             }
             if edge.end > y as f64 {
                 self.active.push(edge)
             }
-            self.pending = rest;
+            self.next += 1;
         }
         Zone::integrate(self.active.iter().copied(), x, y, row)
     }

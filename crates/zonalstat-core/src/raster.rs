@@ -19,6 +19,7 @@ pub(crate) struct Grid {
     pub dy: f64,
     keys: Vec<u16>,
     params: Vec<f64>,
+    ascii: String,
 }
 struct Lerc {
     offset: Vec<u64>,
@@ -28,6 +29,7 @@ struct Lerc {
 pub struct Raster {
     dec: Decoder<Box<dyn Source>>,
     lerc: Option<Lerc>,
+    sparse: Vec<bool>,
     nodata: Option<f64>,
     pub(crate) grid: Grid,
     pub(crate) bw: u32,
@@ -88,6 +90,11 @@ impl Raster {
             .map(|v| v.into_f64_vec())
             .transpose()?
             .unwrap_or_default();
+        let ascii = dec
+            .find_tag(GeoAsciiParamsTag)?
+            .map(|v| v.into_string())
+            .transpose()?
+            .unwrap_or_default();
         let grid = Grid {
             w,
             h,
@@ -97,7 +104,12 @@ impl Raster {
             dy: s[1],
             keys,
             params,
+            ascii,
         };
+        ensure!(
+            grid.x.is_finite() && grid.y.is_finite(),
+            "nonfinite grid origin"
+        );
         let nodata = dec
             .find_tag(GdalNodata)?
             .map(|v| {
@@ -116,18 +128,37 @@ impl Raster {
         } else {
             nodata
         };
-        let lerc = if dec.find_tag_unsigned::<u32>(Compression)? == Some(34887) {
-            let (a, b) = match dec.get_chunk_type() {
-                ChunkType::Tile => (TileOffsets, TileByteCounts),
-                ChunkType::Strip => (StripOffsets, StripByteCounts),
-            };
+        let (a, b) = match dec.get_chunk_type() {
+            ChunkType::Tile => (TileOffsets, TileByteCounts),
+            ChunkType::Strip => (StripOffsets, StripByteCounts),
+        };
+        let size = dec.get_tag_u64_vec(b)?;
+        let blocks = w
+            .div_ceil(bw)
+            .checked_mul(h.div_ceil(bh))
+            .ok_or_else(|| anyhow::anyhow!("too many blocks"))?;
+        ensure!(size.len() == blocks as usize, "invalid block count");
+        let is_lerc = dec.find_tag_unsigned::<u32>(Compression)? == Some(34887);
+        let mut sparse = Vec::new();
+        let offset = if is_lerc || size.contains(&0) {
+            let offsets = dec.get_tag_u64_vec(a)?;
+            ensure!(offsets.len() == size.len(), "invalid block offsets");
+            for (&start, &len) in offsets.iter().zip(&size) {
+                ensure!((start == 0) == (len == 0), "invalid sparse block");
+                sparse.push(len == 0);
+            }
+            offsets
+        } else {
+            Vec::new()
+        };
+        let lerc = if is_lerc {
             let codec = dec
                 .find_tag_unsigned_vec::<u32>(Unknown(50674))?
                 .and_then(|v| v.get(1).copied())
                 .unwrap_or(0);
             Some(Lerc {
-                offset: dec.get_tag_u64_vec(a)?,
-                size: dec.get_tag_u64_vec(b)?,
+                offset,
+                size,
                 codec,
             })
         } else {
@@ -136,6 +167,7 @@ impl Raster {
         Ok(Self {
             dec,
             lerc,
+            sparse,
             grid,
             nodata,
             bw,
@@ -148,7 +180,9 @@ impl Raster {
         let i = y / self.bh * self.grid.w.div_ceil(self.bw) + x / self.bw;
         if self.cached != Some(i) {
             let (w, h) = self.dec.chunk_data_dimensions(i);
-            let mut data = if let Some(l) = &self.lerc {
+            let mut data = if self.sparse.get(i as usize) == Some(&true) {
+                vec![if self.nodata.is_some() { f64::NAN } else { 0. }; w as usize * h as usize]
+            } else if let Some(l) = &self.lerc {
                 let n = l.size[i as usize];
                 ensure!(n <= 256 << 20, "oversized LERC block");
                 let src = self.dec.inner();
@@ -160,16 +194,20 @@ impl Raster {
                     0 => unpacked = raw,
                     1 => {
                         flate2::read::ZlibDecoder::new(&raw[..])
-                            .take(256 << 20)
+                            .take((256 << 20) + 1)
                             .read_to_end(&mut unpacked)?;
                     }
                     2 => {
                         zstd::Decoder::new(&raw[..])?
-                            .take(256 << 20)
+                            .take((256 << 20) + 1)
                             .read_to_end(&mut unpacked)?;
                     }
                     _ => bail!("unknown LERC wrapper"),
                 }
+                ensure!(
+                    unpacked.len() <= 256 << 20,
+                    "oversized decompressed LERC block"
+                );
                 let info = lerc_reader::get_blob_info(&unpacked)?;
                 ensure!(
                     info.width as u32 == self.bw
@@ -177,21 +215,23 @@ impl Raster {
                         && info.depth == 1,
                     "unexpected LERC shape"
                 );
-                let a = lerc_reader::decode_ndarray_f64(&unpacked)?;
-                let mask = lerc_reader::decode_mask_ndarray(&unpacked)?;
-                let mut out = Vec::with_capacity(w as usize * h as usize);
-                for j in 0..h as usize {
-                    for k in j * self.bw as usize..j * self.bw as usize + w as usize {
-                        out.push(
-                            if mask.as_ref().is_some_and(|m| m.as_slice().unwrap()[k] == 0) {
-                                f64::NAN
-                            } else {
-                                a.as_slice().unwrap()[k]
-                            },
-                        );
+                let decoded = lerc_reader::decode_to_f64(&unpacked)?;
+                let mut pixels = decoded.pixels;
+                if let Some(mask) = decoded.mask {
+                    for (v, valid) in pixels.iter_mut().zip(mask) {
+                        if valid == 0 {
+                            *v = f64::NAN;
+                        }
                     }
                 }
-                out
+                if self.bw != w {
+                    for j in 1..h as usize {
+                        let start = j * self.bw as usize;
+                        pixels.copy_within(start..start + w as usize, j * w as usize);
+                    }
+                }
+                pixels.truncate(w as usize * h as usize);
+                pixels
             } else {
                 macro_rules! convert {
                     ($v:expr) => {
